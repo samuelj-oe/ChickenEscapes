@@ -1,5 +1,9 @@
 {
     "characters": ["Gerold", "Toni"],
     "Gerold": "gerold",
-    "Toni": "toni"
+    "Toni": "normal_chicken",
+    "sizes": {
+        "Gerold": 112,
+        "Toni": 112
+    }
 }
