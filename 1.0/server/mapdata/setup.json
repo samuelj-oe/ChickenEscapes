@@ -7,25 +7,9 @@
     "player_health": 100,
     "chicken_health": 50,
     "chicken_damage": 10,
+    "chicken_speed": 105,
+    "chicken_jump_velocity": 520,
     "wave_delay": 3,
     "welcome_message": "Willkommen auf einem ChickenEscapes Server!",
-    "waves_int": 3,
-    "wave": {
-        "1": {
-            "npcs" : {
-                "chicken_normal": 1
-            }
-        },
-        "2": {
-            "npcs": {
-                "chicken_normal": 2
-            }
-        },
-        "3": {
-            "npcs": {
-                "chicken_normal": 3
-            }
-       }
-    },
     "map_file": "clean_barn.json"
 }

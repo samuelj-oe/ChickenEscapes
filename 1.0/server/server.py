@@ -38,8 +38,6 @@ class Server:
         print("[Server] Lade Spieldaten ...")
         with open(os.path.join(MAP_DATA_PATH, "setup.json"), encoding="utf-8") as game_data_file:
             game_data = json.load(game_data_file)
-        self.waves = game_data["waves_int"]
-        self.waves_data = game_data["wave"]
         self.spawn = (float(game_data["spawnx"]), float(game_data["spawny"]))
         map_file = game_data.get("map_file")
         if map_file:
@@ -61,6 +59,18 @@ class Server:
         )
         self.chicken_max_health = int(game_data.get("chicken_health", 50))
         self.wave_delay = max(1.0, float(game_data.get("wave_delay", 3.0)))
+        self.chicken_jump_velocity = max(
+            440.0,
+            float(game_data.get("chicken_jump_velocity", 520.0)),
+        )
+        self.chicken_jump_height = (
+            self.chicken_jump_velocity * self.chicken_jump_velocity
+            / (2 * 780 * self.gravity_param)
+        )
+        self.chicken_speed = max(
+            70.0,
+            float(game_data.get("chicken_speed", 105.0)),
+        )
         print("[Server] Spieldaten geladen!")
 
         print("[Server] Lade Animationen ...")
@@ -177,24 +187,31 @@ class Server:
             player["attack_hit_ids"] = set()
 
     def spawn_wave(self):
-        wave_data = self.waves_data.get(str(self.current_wave), {})
-        npc_counts = wave_data.get("npcs", {})
-        chicken_count = int(npc_counts.get("chicken_normal", 0))
+        chicken_count = min(20, 2 * self.current_wave - 1)
+        health_multiplier = 1.0 + (self.current_wave - 1) * 0.20
+        speed_multiplier = 1.0 + (self.current_wave - 1) * 0.08
+        damage_multiplier = 1.0 + (self.current_wave - 1) * 0.12
+        chicken_health = max(1, int(round(self.chicken_max_health * health_multiplier)))
+        chicken_speed = self.chicken_speed * speed_multiplier
+        chicken_damage = max(1, int(round(self.player_contact_damage * damage_multiplier)))
         for index in range(chicken_count):
             chicken_id = uuid.uuid4().hex
-            x = 720.0 - (index % 4) * 45.0
+            x = 720.0 - (index % 8) * 42.0
             self.chicken_states[chicken_id] = {
                 "x": x,
                 "y": 102.0,
                 "velocity_y": 0.0,
                 "direction": 0,
                 "on_ground": True,
-                "health": self.chicken_max_health,
-                "max_health": self.chicken_max_health,
+                "health": chicken_health,
+                "max_health": chicken_health,
+                "speed": chicken_speed,
+                "damage": chicken_damage,
                 "facing_left": False,
                 "action": "idle",
                 "attack_cooldown_until": 0.0,
                 "hit_flash_until": 0.0,
+                "jump_cooldown_until": 0.0,
             }
         self.wave_started = True
 
@@ -206,16 +223,10 @@ class Server:
             if self.wave_cleared_at is None:
                 self.wave_cleared_at = now
             elif now >= self.wave_cleared_at + self.wave_delay:
-                if self.current_wave < self.waves:
-                    self.current_wave += 1
-                    self.wave_cleared_at = None
-                    self.wave_started = False
-                    self.spawn_wave()
-                else:
-                    self.current_wave = 1
-                    self.wave_cleared_at = None
-                    self.wave_started = False
-                    self.spawn_wave()
+                self.current_wave += 1
+                self.wave_cleared_at = None
+                self.wave_started = False
+                self.spawn_wave()
 
     def get_nearest_player(self, chicken):
         alive_players = [
@@ -226,7 +237,71 @@ class Server:
             return None
         return min(
             alive_players,
-            key=lambda player: abs(player["x"] - chicken["x"]),
+            key=lambda player: (
+                (player["x"] - chicken["x"]) ** 2
+                + (player["y"] - chicken["y"]) ** 2
+            ) ** 0.5,
+        )
+
+    def platform_data(self):
+        platforms = []
+        for key, platform in self.map.items():
+            if not key.isdigit():
+                continue
+            x1, y1, x2, y2 = platform["size"]
+            platforms.append({
+                "left": min(float(x1), float(x2)),
+                "right": max(float(x1), float(x2)),
+                "surface": max(float(y1), float(y2)),
+            })
+        return platforms
+
+    def surface_at(self, x, y):
+        candidates = []
+        for platform in self.platform_data():
+            if platform["left"] - 18 <= x <= platform["right"] + 18:
+                difference = abs(platform["surface"] - y)
+                if difference <= 25:
+                    candidates.append((difference, platform["surface"]))
+        return min(candidates)[1] if candidates else 102.0
+
+    def target_platform(self, target):
+        platforms = self.platform_data()
+        candidates = [
+            platform for platform in platforms
+            if platform["left"] - 18 <= target["x"] <= platform["right"] + 18
+            and abs(platform["surface"] - target["y"]) <= 25
+        ]
+        if not candidates:
+            return None
+        return min(
+            candidates,
+            key=lambda platform: abs(platform["surface"] - target["y"]),
+        )
+
+    def next_platform_towards(self, chicken, target):
+        target_platform = self.target_platform(target)
+        current_surface = self.surface_at(chicken["x"], chicken["y"])
+        platforms = [
+            platform for platform in self.platform_data()
+            if 0 < platform["surface"] - current_surface + 5 <= self.chicken_jump_height
+            and platform["surface"] <= (
+                target_platform["surface"] + 5
+                if target_platform is not None
+                else target["y"] + 5
+            )
+        ]
+        if not platforms:
+            return None
+
+        target_x = target["x"]
+        return min(
+            platforms,
+            key=lambda platform: (
+                0 if platform["left"] <= target_x <= platform["right"] else 1,
+                abs(((platform["left"] + platform["right"]) / 2) - target_x),
+                -platform["surface"],
+            ),
         )
 
     def chicken_lands(self, chicken, old_y, next_y):
@@ -252,20 +327,33 @@ class Server:
             chicken["direction"] = 0
         else:
             dx = target["x"] - chicken["x"]
-            if abs(dx) > 24:
+            next_platform = self.next_platform_towards(chicken, target)
+            if next_platform is not None:
+                if chicken["x"] + 18 < next_platform["left"]:
+                    chicken["direction"] = 1
+                elif chicken["x"] - 18 > next_platform["right"]:
+                    chicken["direction"] = -1
+                else:
+                    chicken["direction"] = 1 if target["x"] >= chicken["x"] else -1
+                    if (
+                        chicken["on_ground"]
+                        and now >= chicken["jump_cooldown_until"]
+                        and next_platform["surface"] - chicken["y"] > 20
+                    ):
+                        chicken["velocity_y"] = self.chicken_jump_velocity
+                        chicken["on_ground"] = False
+                        chicken["jump_cooldown_until"] = now + 0.45
+            elif abs(dx) > 24:
                 chicken["direction"] = 1 if dx > 0 else -1
-                chicken["facing_left"] = dx < 0
             else:
                 chicken["direction"] = 0
+            if chicken["direction"]:
+                chicken["facing_left"] = chicken["direction"] < 0
 
         chicken["x"] = max(
             18,
-            min(WIDTH - 18, chicken["x"] + chicken["direction"] * 105 * delta_time),
+            min(WIDTH - 18, chicken["x"] + chicken["direction"] * chicken["speed"] * delta_time),
         )
-
-        if target is not None and target["y"] - chicken["y"] > 35 and chicken["on_ground"]:
-            chicken["velocity_y"] = 330.0
-            chicken["on_ground"] = False
 
         old_y = chicken["y"]
         chicken["velocity_y"] -= 780 * self.gravity_param * delta_time
@@ -291,9 +379,10 @@ class Server:
             if distance_x < 38 and distance_y < 58:
                 chicken["action"] = "attack"
                 if now >= chicken["attack_cooldown_until"]:
-                    chicken["attack_cooldown_until"] = now + 1.0
+                    attack_interval = max(0.35, 1.0 - (self.current_wave - 1) * 0.04)
+                    chicken["attack_cooldown_until"] = now + attack_interval
                     if target["health"] > 0:
-                        target["health"] = max(0, target["health"] - self.player_contact_damage)
+                        target["health"] = max(0, target["health"] - chicken["damage"])
                         if target["health"] == 0:
                             target["respawn_at"] = now + 3.0
             elif not chicken["on_ground"]:
@@ -405,7 +494,6 @@ class Server:
                 "type": "frame",
                 "map": self.map,
                 "wave": self.current_wave,
-                "waves": self.waves,
                 "entities": {
                     "players": {
                         player_id: {

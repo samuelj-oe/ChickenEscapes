@@ -4,6 +4,9 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+import asyncio
+import websockets
+from fastapi import WebSocket, WebSocketDisconnect
 from nicegui import app, ui
 
 
@@ -17,9 +20,11 @@ CHARACTER_DATA = json.loads((GAME_ROOT / "characters.json").read_text(encoding="
 CHARACTERS = CHARACTER_DATA["characters"]
 
 local_servers: set[subprocess.Popen] = set()
+shared_server_process: Optional[subprocess.Popen] = None
 
 
 def stop_local_servers() -> None:
+    global shared_server_process
     for process in tuple(local_servers):
         if process.poll() is None:
             process.terminate()
@@ -29,6 +34,84 @@ def stop_local_servers() -> None:
                 process.kill()
                 process.wait()
         local_servers.discard(process)
+    if shared_server_process and shared_server_process.poll() is None:
+        shared_server_process.terminate()
+        try:
+                shared_server_process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+                shared_server_process.kill()
+                shared_server_process.wait()
+    shared_server_process = None
+
+
+def ensure_shared_server() -> subprocess.Popen:
+    global shared_server_process
+    if shared_server_process and shared_server_process.poll() is None:
+        return shared_server_process
+    shared_server_process = subprocess.Popen(
+        [sys.executable, str(SERVER_SCRIPT)],
+        cwd=str(SERVER_ROOT),
+    )
+    return shared_server_process
+
+
+@app.websocket("/game-ws")
+async def game_websocket_proxy(websocket: WebSocket) -> None:
+    await websocket.accept()
+    process = ensure_shared_server()
+    port = int(SETUP.get("port", 8765))
+    deadline = asyncio.get_running_loop().time() + 12
+
+    while True:
+        if process.poll() is not None:
+            await websocket.close(code=1011)
+            return
+        try:
+            upstream = await websockets.connect(
+                f"ws://127.0.0.1:{port}",
+                open_timeout=1,
+            )
+            break
+        except Exception:
+            if asyncio.get_running_loop().time() >= deadline:
+                await websocket.close(code=1011)
+                return
+            await asyncio.sleep(0.25)
+
+    try:
+        async with upstream:
+            async def browser_to_server() -> None:
+                while True:
+                    try:
+                        message = await websocket.receive_text()
+                    except WebSocketDisconnect:
+                        return
+                    await upstream.send(message)
+
+            async def server_to_browser() -> None:
+                try:
+                    async for message in upstream:
+                        await websocket.send_text(message)
+                except websockets.exceptions.ConnectionClosed:
+                    return
+
+            browser_task = asyncio.create_task(browser_to_server())
+            server_task = asyncio.create_task(server_to_browser())
+            done, pending = await asyncio.wait(
+                (browser_task, server_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+    except WebSocketDisconnect:
+        pass
+    except websockets.exceptions.ConnectionClosed:
+        pass
+    finally:
+        try:
+            await websocket.close()
+        except RuntimeError:
+            pass
 
 
 app.add_static_files("/assets", str(GAME_ROOT))
@@ -139,6 +222,9 @@ def launcher_page() -> None:
             address_input = ui.input("Serveradresse", value=storage["server_address"]).props("outlined").classes("w-full mt-4")
             port_input = ui.input("Serverport", value=storage["server_port"]).props("outlined inputmode=numeric").classes("w-full mt-2")
             name_input = ui.input("Dein Name", value=storage["name"]).props("outlined").classes("w-full mt-2")
+            ui.label("Das Spiel läuft über Port 8080. Eine zusätzliche WebSocket-Portfreigabe ist nicht nötig.").classes(
+                "text-sm chicken-muted mt-2"
+            )
 
             character_selector(ui.column().classes("w-full items-center mt-3"))
 
@@ -239,15 +325,7 @@ def launcher_page() -> None:
 
     def stop_game() -> None:
         ui.run_javascript("if (window.closeChickenGame) window.closeChickenGame();")
-        if local_server["process"] and local_server["process"].poll() is None:
-            local_server["process"].terminate()
-            try:
-                local_server["process"].wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                local_server["process"].kill()
-                local_server["process"].wait()
-            local_server["process"] = None
-        stop_local_servers()
+        local_server["process"] = None
 
     def create_local_game() -> None:
         if not validate_name():
@@ -255,15 +333,11 @@ def launcher_page() -> None:
         port = int(SETUP.get("port", 8765))
         stop_game()
         try:
-            process = subprocess.Popen(
-                [sys.executable, str(SERVER_SCRIPT)],
-                cwd=str(SERVER_ROOT),
-            )
+            process = ensure_shared_server()
         except OSError as error:
             ui.notify(f"Lokaler Server konnte nicht gestartet werden: {error}", type="negative")
             return
         local_server["process"] = process
-        local_servers.add(process)
         storage["server_address"] = "localhost"
         storage["server_port"] = str(port)
         start_remote_game("localhost", port, local=True)
@@ -325,7 +399,6 @@ window.startChickenGame = function (config) {
   window.chickenPlayers = {};
   window.chickenEnemies = {};
   window.chickenWave = 1;
-  window.chickenWaveCount = 1;
   window.chickenPlayerId = null;
   window.chickenPendingJump = false;
   window.chickenPendingAttack = false;
@@ -406,7 +479,8 @@ window.startChickenGame = function (config) {
   let retryDeadline = Date.now() + (config.retry ? 12000 : 3000);
   const connect = () => {
     if (!window.chickenRunning) return;
-    const socket = new WebSocket(`ws://${config.address}:${config.port}`);
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = new WebSocket(`${protocol}//${window.location.host}/game-ws`);
     window.chickenSocket = socket;
     socket.onopen = () => {
       socket.send(JSON.stringify({
@@ -432,7 +506,6 @@ window.startChickenGame = function (config) {
         window.chickenPlayers = message.entities?.players || {};
         window.chickenEnemies = message.entities?.chickens || {};
         window.chickenWave = message.wave || 1;
-        window.chickenWaveCount = message.waves || 1;
       } else if (message.type === 'player_left') {
         delete window.chickenPlayers[message.player_id];
       }
@@ -542,7 +615,7 @@ window.startChickenGame = function (config) {
       ctx.font = '18px sans-serif';
       ctx.fillText(map.name || 'Chicken Escapes', 15, 29);
       ctx.textAlign = 'right';
-      ctx.fillText(`Welle ${window.chickenWave}/${window.chickenWaveCount}`, 785, 29);
+      ctx.fillText(`Welle ${window.chickenWave}`, 785, 29);
     }
     if (window.chickenPaused) {
       ctx.fillStyle = 'rgba(40,28,10,.68)';
@@ -562,6 +635,7 @@ window.startChickenGame = function (config) {
     rebuild()
 
 
+app.on_startup(ensure_shared_server)
 app.on_shutdown(stop_local_servers)
 
 
