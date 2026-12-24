@@ -4,12 +4,26 @@
     "gravity": 1,
     "speed": 1,
     "damage": 1,
+    "player_health": 100,
+    "chicken_health": 50,
+    "chicken_damage": 10,
+    "wave_delay": 3,
     "welcome_message": "Willkommen auf einem ChickenEscapes Server!",
-    "waves_int": 1,
+    "waves_int": 3,
     "wave": {
         "1": {
             "npcs" : {
                 "chicken_normal": 1
+            }
+        },
+        "2": {
+            "npcs": {
+                "chicken_normal": 2
+            }
+        },
+        "3": {
+            "npcs": {
+                "chicken_normal": 3
             }
        }
     },

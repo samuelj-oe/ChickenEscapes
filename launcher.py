@@ -323,6 +323,9 @@ window.startChickenGame = function (config) {
   window.chickenKeys = {};
   window.chickenMap = null;
   window.chickenPlayers = {};
+  window.chickenEnemies = {};
+  window.chickenWave = 1;
+  window.chickenWaveCount = 1;
   window.chickenPlayerId = null;
   window.chickenPendingJump = false;
   window.chickenPendingAttack = false;
@@ -427,6 +430,9 @@ window.startChickenGame = function (config) {
         window.chickenMap = message.map;
       } else if (message.type === 'frame') {
         window.chickenPlayers = message.entities?.players || {};
+        window.chickenEnemies = message.entities?.chickens || {};
+        window.chickenWave = message.wave || 1;
+        window.chickenWaveCount = message.waves || 1;
       } else if (message.type === 'player_left') {
         delete window.chickenPlayers[message.player_id];
       }
@@ -501,6 +507,33 @@ window.startChickenGame = function (config) {
         ctx.font = '16px sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText(player.name || 'Player', x, 600 - y - spriteHeight - 6);
+        const health = Math.max(0, Number(player.health || 0));
+        const maxHealth = Math.max(1, Number(player.max_health || 100));
+        const barWidth = 78;
+        ctx.fillStyle = 'rgba(20,20,20,.85)';
+        ctx.fillRect(x - barWidth / 2, 600 - y - spriteHeight - 24, barWidth, 8);
+        ctx.fillStyle = health / maxHealth > 0.35 ? '#78c850' : '#d64b42';
+        ctx.fillRect(x - barWidth / 2 + 2, 600 - y - spriteHeight - 22, (barWidth - 4) * health / maxHealth, 4);
+      });
+      Object.entries(window.chickenEnemies).forEach(([id, chicken]) => {
+        const sprite = characterSprite('normal_chicken');
+        const x = Number(chicken.x || 0);
+        const y = Number(chicken.y || 102);
+        const targetHeight = 76;
+        let spriteWidth = targetHeight;
+        if (sprite) spriteWidth = targetHeight * sprite.width / sprite.height;
+        ctx.save();
+        ctx.translate(x, 600 - y);
+        if (!chicken.facing_left) ctx.scale(-1, 1);
+        if (sprite) ctx.drawImage(sprite, -spriteWidth / 2, -targetHeight, spriteWidth, targetHeight);
+        ctx.restore();
+        const health = Math.max(0, Number(chicken.health || 0));
+        const maxHealth = Math.max(1, Number(chicken.max_health || 50));
+        const barWidth = 62;
+        ctx.fillStyle = 'rgba(20,20,20,.85)';
+        ctx.fillRect(x - barWidth / 2, 600 - y - targetHeight - 10, barWidth, 7);
+        ctx.fillStyle = chicken.hit ? '#fff7a8' : '#dc5a47';
+        ctx.fillRect(x - barWidth / 2 + 2, 600 - y - targetHeight - 8, (barWidth - 4) * health / maxHealth, 3);
       });
       ctx.fillStyle = 'rgba(28,22,16,.78)';
       ctx.fillRect(0, 0, 800, 45);
@@ -508,6 +541,8 @@ window.startChickenGame = function (config) {
       ctx.textAlign = 'left';
       ctx.font = '18px sans-serif';
       ctx.fillText(map.name || 'Chicken Escapes', 15, 29);
+      ctx.textAlign = 'right';
+      ctx.fillText(`Welle ${window.chickenWave}/${window.chickenWaveCount}`, 785, 29);
     }
     if (window.chickenPaused) {
       ctx.fillStyle = 'rgba(40,28,10,.68)';

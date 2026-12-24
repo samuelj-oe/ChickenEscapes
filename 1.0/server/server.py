@@ -25,6 +25,10 @@ class Server:
         self.host = None if self.hostname == "0.0.0.0" else self.hostname
         self.clients = set()
         self.player_states = {}
+        self.chicken_states = {}
+        self.current_wave = 1
+        self.wave_cleared_at = None
+        self.wave_started = False
         self.load_game_data()
         print("[Server] Servereinstellungen geladen!")
         print(f"[Server] Initialisiere Server auf version v{VERSION}...")
@@ -47,6 +51,16 @@ class Server:
         self.gravity_param = max(0.1, float(game_data["gravity"]))
         self.speed_param = max(0.1, float(game_data["speed"]))
         self.damage_param = game_data["damage"]
+        self.player_max_health = int(game_data.get("player_health", 100))
+        self.player_contact_damage = max(
+            1,
+            int(
+                int(game_data.get("chicken_damage", 10))
+                * max(0.1, float(game_data["damage"]))
+            ),
+        )
+        self.chicken_max_health = int(game_data.get("chicken_health", 50))
+        self.wave_delay = max(1.0, float(game_data.get("wave_delay", 3.0)))
         print("[Server] Spieldaten geladen!")
 
         print("[Server] Lade Animationen ...")
@@ -107,6 +121,10 @@ class Server:
                             "character": character[:32],
                             "facing_left": False,
                             "action": "idle",
+                            "health": self.player_max_health,
+                            "max_health": self.player_max_health,
+                            "attack_hit_ids": set(),
+                            "respawn_at": 0.0,
                         }
                         self.clients.add(websocket)
                         await send({**self.join_data, "player_id": player_id})
@@ -156,6 +174,171 @@ class Server:
         if data.get("attack") is True and now >= player["attack_cooldown_until"]:
             player["attack_until"] = now + 0.48
             player["attack_cooldown_until"] = player["attack_until"]
+            player["attack_hit_ids"] = set()
+
+    def spawn_wave(self):
+        wave_data = self.waves_data.get(str(self.current_wave), {})
+        npc_counts = wave_data.get("npcs", {})
+        chicken_count = int(npc_counts.get("chicken_normal", 0))
+        for index in range(chicken_count):
+            chicken_id = uuid.uuid4().hex
+            x = 720.0 - (index % 4) * 45.0
+            self.chicken_states[chicken_id] = {
+                "x": x,
+                "y": 102.0,
+                "velocity_y": 0.0,
+                "direction": 0,
+                "on_ground": True,
+                "health": self.chicken_max_health,
+                "max_health": self.chicken_max_health,
+                "facing_left": False,
+                "action": "idle",
+                "attack_cooldown_until": 0.0,
+                "hit_flash_until": 0.0,
+            }
+        self.wave_started = True
+
+    def update_wave(self, now):
+        if not self.wave_started:
+            self.spawn_wave()
+
+        if not self.chicken_states:
+            if self.wave_cleared_at is None:
+                self.wave_cleared_at = now
+            elif now >= self.wave_cleared_at + self.wave_delay:
+                if self.current_wave < self.waves:
+                    self.current_wave += 1
+                    self.wave_cleared_at = None
+                    self.wave_started = False
+                    self.spawn_wave()
+                else:
+                    self.current_wave = 1
+                    self.wave_cleared_at = None
+                    self.wave_started = False
+                    self.spawn_wave()
+
+    def get_nearest_player(self, chicken):
+        alive_players = [
+            player for player in self.player_states.values()
+            if player["health"] > 0
+        ]
+        if not alive_players:
+            return None
+        return min(
+            alive_players,
+            key=lambda player: abs(player["x"] - chicken["x"]),
+        )
+
+    def chicken_lands(self, chicken, old_y, next_y):
+        landed_y = None
+        if chicken["velocity_y"] <= 0:
+            for key, platform in self.map.items():
+                if not key.isdigit():
+                    continue
+                x1, y1, x2, y2 = platform["size"]
+                left, right = sorted((float(x1), float(x2)))
+                surface = max(float(y1), float(y2))
+                overlaps = (
+                    chicken["x"] + 18 > left
+                    and chicken["x"] - 18 < right
+                )
+                if overlaps and old_y >= surface >= next_y:
+                    landed_y = max(landed_y or surface, surface)
+        return landed_y
+
+    def update_chicken(self, chicken_id, chicken, delta_time, now):
+        target = self.get_nearest_player(chicken)
+        if target is None:
+            chicken["direction"] = 0
+        else:
+            dx = target["x"] - chicken["x"]
+            if abs(dx) > 24:
+                chicken["direction"] = 1 if dx > 0 else -1
+                chicken["facing_left"] = dx < 0
+            else:
+                chicken["direction"] = 0
+
+        chicken["x"] = max(
+            18,
+            min(WIDTH - 18, chicken["x"] + chicken["direction"] * 105 * delta_time),
+        )
+
+        if target is not None and target["y"] - chicken["y"] > 35 and chicken["on_ground"]:
+            chicken["velocity_y"] = 330.0
+            chicken["on_ground"] = False
+
+        old_y = chicken["y"]
+        chicken["velocity_y"] -= 780 * self.gravity_param * delta_time
+        next_y = old_y + chicken["velocity_y"] * delta_time
+        landed_y = self.chicken_lands(chicken, old_y, next_y)
+        if landed_y is not None:
+            chicken["y"] = landed_y
+            chicken["velocity_y"] = 0.0
+            chicken["on_ground"] = True
+        else:
+            chicken["y"] = next_y
+            chicken["on_ground"] = False
+
+        if chicken["y"] < -40:
+            chicken["x"] = 720.0
+            chicken["y"] = 102.0
+            chicken["velocity_y"] = 0.0
+            chicken["on_ground"] = True
+
+        if target is not None:
+            distance_x = abs(target["x"] - chicken["x"])
+            distance_y = abs(target["y"] - chicken["y"])
+            if distance_x < 38 and distance_y < 58:
+                chicken["action"] = "attack"
+                if now >= chicken["attack_cooldown_until"]:
+                    chicken["attack_cooldown_until"] = now + 1.0
+                    if target["health"] > 0:
+                        target["health"] = max(0, target["health"] - self.player_contact_damage)
+                        if target["health"] == 0:
+                            target["respawn_at"] = now + 3.0
+            elif not chicken["on_ground"]:
+                chicken["action"] = "jump"
+            elif chicken["direction"]:
+                chicken["action"] = "walk"
+            else:
+                chicken["action"] = "idle"
+        else:
+            chicken["action"] = "idle"
+
+    def update_player_attacks(self, now):
+        for player in self.player_states.values():
+            if now >= player["attack_until"]:
+                continue
+            if player["health"] <= 0:
+                continue
+            for chicken_id, chicken in tuple(self.chicken_states.items()):
+                if chicken_id in player["attack_hit_ids"]:
+                    continue
+                distance_x = chicken["x"] - player["x"]
+                if player["facing_left"]:
+                    in_front = -72 <= distance_x <= 10
+                else:
+                    in_front = -10 <= distance_x <= 72
+                if in_front and abs(chicken["y"] - player["y"]) < 70:
+                    chicken["health"] -= 25
+                    chicken["hit_flash_until"] = now + 0.12
+                    player["attack_hit_ids"].add(chicken_id)
+                    if chicken["health"] <= 0:
+                        del self.chicken_states[chicken_id]
+
+    def update_players(self, delta_time, now):
+        for player in tuple(self.player_states.values()):
+            if player["health"] <= 0:
+                if now >= player["respawn_at"]:
+                    player["health"] = player["max_health"]
+                    player["x"], player["y"] = self.spawn
+                    player["velocity_y"] = 0.0
+                    player["on_ground"] = True
+                    player["direction"] = 0
+                    player["action"] = "idle"
+                else:
+                    continue
+            self.update_player(player, delta_time, now)
 
     def update_player(self, player, delta_time, now):
         player["x"] = max(
@@ -212,12 +395,17 @@ class Server:
             now = time.monotonic()
             delta_time = min(max(now - previous_update, 0.0), 0.05)
             previous_update = now
-            for player in self.player_states.values():
-                self.update_player(player, delta_time, now)
+            self.update_wave(now)
+            self.update_players(delta_time, now)
+            for chicken_id, chicken in tuple(self.chicken_states.items()):
+                self.update_chicken(chicken_id, chicken, delta_time, now)
+            self.update_player_attacks(now)
 
             frame_update = {
                 "type": "frame",
                 "map": self.map,
+                "wave": self.current_wave,
+                "waves": self.waves,
                 "entities": {
                     "players": {
                         player_id: {
@@ -227,9 +415,23 @@ class Server:
                             "character": state["character"],
                             "facing_left": state["facing_left"],
                             "action": state["action"],
+                            "health": state["health"],
+                            "max_health": state["max_health"],
                         }
                         for player_id, state in self.player_states.items()
-                    }
+                    },
+                    "chickens": {
+                        chicken_id: {
+                            "x": state["x"],
+                            "y": state["y"],
+                            "facing_left": state["facing_left"],
+                            "action": state["action"],
+                            "health": state["health"],
+                            "max_health": state["max_health"],
+                            "hit": now < state["hit_flash_until"],
+                        }
+                        for chicken_id, state in self.chicken_states.items()
+                    },
                 },
             }
 
