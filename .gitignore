@@ -2,4 +2,5 @@
 WinVenv
 LxVenv
 __pycache__
+*.pyc
 .nicegui
