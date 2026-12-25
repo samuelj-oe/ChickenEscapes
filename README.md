@@ -6,7 +6,9 @@ Die Benutzeroberfläche und das Launcher-Menü laufen mit NiceGUI.
 
 ## Direkt im Browser spielen
 
-Wenn ChickenEscapes auf einer Website bereitgestellt wurde, öffne einfach die Website in deinem Browser und starte das Spiel über das Menü. Eine Python-Installation ist für das Spielen nicht erforderlich.
+ChickenEscapes ist spielbar unter:
+https://chicken.oenetz.de
+Öffne einfach die Website in deinem Browser und starte das Spiel über das Menü. Eine Installation ist für das Spielen nicht erforderlich.
 
 ## Features
 
