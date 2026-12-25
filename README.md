@@ -6,8 +6,8 @@ Die Benutzeroberfläche und das Launcher-Menü laufen mit NiceGUI.
 
 ## Direkt im Browser spielen
 
-ChickenEscapes ist spielbar unter:\n
-https://chicken.oenetz.de\n
+ChickenEscapes ist spielbar unter:\
+https://chicken.oenetz.de\
 Öffne einfach die Website in deinem Browser und starte das Spiel über das Menü. Eine Installation ist für das Spielen nicht erforderlich.
 
 ## Features
